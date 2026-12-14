@@ -1,0 +1,356 @@
+cat /etc/os-release
+uname -m
+python3 --version
+sudo apt update
+sudo apt install -y git curl wget
+cd ~
+git clone https://github.com/dw-0/kiauh.git
+cd ~
+git clone https://github.com/dw-0/kiauh.git
+cd ~
+git -c http.version=HTTP/1.1 clone   --depth 1   https://github.com/dw-0/kiauh.git
+cd ~
+git -c http.version=HTTP/1.1 clone   --depth 1   https://github.com/dw-0/kiauh.git
+cd ~/kiauh
+./kiauh.sh
+cd ~
+curl --http1.1 -L   --retry 5   --retry-delay 3   --connect-timeout 20   -o /tmp/fluidd.zip   https://github.com/fluidd-core/fluidd/releases/latest/download/fluidd.zip
+ls -lh /tmp/fluidd.zip
+file /tmp/fluidd.zip
+unzip -t /tmp/fluidd.zip | tail -n 3
+No errors detected in compressed data of /tmp/fluidd.zip.
+-bash: No: command not found
+sudo mkdir -p /home/pi/fluidd
+sudo unzip -oq /tmp/fluidd.zip -d /home/pi/fluidd
+sudo chown -R pi:pi /home/pi/fluidd
+sudo mkdir -p /home/pi/fluidd
+sudo unzip -oq /tmp/fluidd.zip -d /home/pi/fluidd
+sudo chown -R pi:pi /home/pi/fluidd
+ls -lh /home/pi/fluidd/index.html
+sudo systemctl status nginx --no-pager
+ls -l /etc/nginx/sites-enabled/
+sudo nginx -t
+ls -l /etc/nginx/sites-enabled/
+sudo grep -RnE 'listen |root |server_name ' /etc/nginx/sites-enabled/ /etc/nginx/conf.d/
+default -> /etc/nginx/sites-available/default
+root /var/www/html;
+listen 80 default_server;
+sudo tee /etc/nginx/sites-available/fluidd > /dev/null <<'EOF'
+server {
+    listen 80;
+    listen [::]:80;
+
+    server_name _;
+
+    root /home/pi/fluidd;
+    index index.html;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+EOF
+
+sudo rm /etc/nginx/sites-enabled/default
+sudo ln -s /etc/nginx/sites-available/fluidd /etc/nginx/sites-enabled/fluidd
+sudo nginx -t
+sudo systemctl reload nginx
+sudo tail -n 25 /var/log/nginx/error.log
+sudo systemctl is-active moonraker
+curl -sS --max-time 5 http://127.0.0.1:7125/server/info
+sudo nginx -t
+"klippy_connected": true,
+"klippy_state": "error"
+sudo cp /etc/nginx/sites-available/fluidd /etc/nginx/sites-available/fluidd.bak
+sudo tee /etc/nginx/sites-available/fluidd > /dev/null <<'EOF'
+server {
+    listen 80;
+    listen [::]:80;
+
+    server_name _;
+
+    root /home/pi/fluidd;
+    index index.html;
+
+    client_max_body_size 100M;
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location /websocket {
+        proxy_pass http://127.0.0.1:7125/websocket;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_read_timeout 86400;
+    }
+
+    location /printer/ {
+        proxy_pass http://127.0.0.1:7125;
+        proxy_set_header Host $host;
+    }
+
+    location /server/ {
+        proxy_pass http://127.0.0.1:7125;
+        proxy_set_header Host $host;
+    }
+
+    location /access/ {
+        proxy_pass http://127.0.0.1:7125;
+        proxy_set_header Host $host;
+    }
+
+    location /machine/ {
+        proxy_pass http://127.0.0.1:7125;
+        proxy_set_header Host $host;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:7125;
+        proxy_set_header Host $host;
+    }
+}
+EOF
+
+sudo nginx -t
+sudo systemctl reload nginx
+curl -sS http://127.0.0.1/server/info
+ls -l /dev/serial/by-id/
+grep -A 5 '^\[mcu\]' ~/printer_data/config/printer.cfg
+lsusb
+mkdir -p /home/pi/voron-backup
+ls -lh /home/pi/voron-backup/
+tar -tzf /home/pi/voron-backup/legacy-config-backup.tar.gz | head -n 60
+tar -tzf /home/pi/voron-backup/config-backup.tar.gz
+mkdir -p ~/voron-backup/restore
+tar -xzf ~/voron-backup/legacy-config-backup.tar.gz   -C ~/voron-backup/restore klipper_config/
+cp -a ~/printer_data/config   ~/voron-backup/new-system-config-before-restore
+cp -a ~/voron-backup/restore/klipper_config/printer.cfg   ~/printer_data/config/
+cp -a ~/voron-backup/restore/klipper_config/klicky-probe-for_Trident.cfg   ~/printer_data/config/
+cp -a ~/voron-backup/restore/klipper_config/klicky-z-calibration.cfg   ~/printer_data/config/
+grep -nE '^\[include |^\[mcu.*\]|^[[:space:]]*serial:|klipper_config|printer_data|fluidd.cfg'   ~/printer_data/config/printer.cfg
+grep -nE 'klipper_config|printer_data|^(\[include |\[mcu)'   ~/printer_data/config/klicky-probe-for_Trident.cfg   ~/printer_data/config/klicky-z-calibration.cfg
+ls -lh ~/printer_data/config/fluidd.cfg
+ls -lh ~/voron-backup/restore/klipper_config/fluidd.cfg
+grep -nE '^\[(gcode_macro|respond|pause_resume|display_status|exclude_object)'   ~/printer_data/config/printer.cfg   ~/printer_data/config/fluidd.cfg   ~/voron-backup/restore/klipper_config/fluidd.cfg
+cp -a ~/voron-backup/restore/klipper_config/fluidd.cfg   ~/printer_data/config/fluidd.cfg
+cp ~/printer_data/config/fluidd.cfg   ~/printer_data/config/fluidd.cfg.bak
+sed -i '/^\[pause_resume\]$/d; /^\[display_status\]$/d'   ~/printer_data/config/fluidd.cfg
+grep -nE '^\[(pause_resume|display_status|gcode_macro)'   ~/printer_data/config/fluidd.cfg
+grep -nE '^\[(include|exclude_object|pause_resume|display_status|virtual_sdcard|mcu)' ~/printer_data/config/printer.cfg
+grep -nE 'klipper_config|printer_data|^(\[include|[[:space:]]*path:)'   ~/printer_data/config/*.cfg
+/home/pi/printer_data/gcodes
+sed -i 's|path: ~/gcode_files|path: /home/pi/printer_data/gcodes|'   ~/printer_data/config/printer.cfg
+/home/pi/printer_data/config/fluidd.cfg:2:path: /home/pi/gcode_files
+sed -n '1,20p' ~/printer_data/config/fluidd.cfg
+[virtual_sdcard]
+path: /home/pi/gcode_files
+cp ~/printer_data/config/fluidd.cfg    ~/voron-backup/fluidd-before-fix.cfg
+sed -i '1,2d' ~/printer_data/config/fluidd.cfg
+grep -nE '^\[(virtual_sdcard|pause_resume|display_status|gcode_macro)'   ~/printer_data/config/*.cfg
+macro PAUSE]
+[gcode_macro RESUM
+grep -n '^\[exclude_object\]' ~/printer_data/config/printer.cfg
+printf '\n[exclude_object]\n' >> ~/printer_data/config/printer.cfg
+grep -n -A 2 '^\[virtual_sdcard\]' ~/printer_data/config/printer.cfg
+grep -n '^\[exclude_object\]' ~/printer_data/config/printer.cfg
+sudo systemctl restart klipper
+curl -sS http://127.0.0.1:7125/printer/info
+grep -n -A 20 '^\[heater_bed\]' ~/printer_data/config/printer.cfg
+grep -n -A 12 '^\[heater_bed\]' ~/voron-backup/restore/klipper_config/printer.cfg
+grep -n -A 100 '^#\*# <---------------------- SAVE_CONFIG' ~/printer_data/config/printer.cfg | tail -n 100
+grep -niE 'heater_bed|control =|pid_kp =|pid_ki =|pid_kd =' ~/printer_data/config/printer.cfg | tail -n 35
+cp ~/printer_data/config/printer.cfg    ~/voron-backup/printer-before-saveconfig-fix.cfg
+python3 - <<'PY'
+from pathlib import Path
+
+p = Path.home() / "printer_data/config/printer.cfg"
+s = p.read_text()
+
+marker = "#*# <---------------------- SAVE_CONFIG"
+assert marker in s, "未找到 SAVE_CONFIG 标记，未修改文件"
+assert s.count("[exclude_object]") == 1, "exclude_object 数量异常，未修改文件"
+
+before, after = s.split(marker, 1)
+before = before.replace("[exclude_object]", "")
+after = after.replace("[exclude_object]", "")
+
+p.write_text(before.rstrip() + "\n\n[exclude_object]\n\n" + marker + after)
+print("修改完成：exclude_object 已移动到 SAVE_CONFIG 前面")
+PY
+
+tail -n 32 ~/printer_data/config/printer.cfg
+sudo systemctl restart klipper
+sleep 5
+curl -sS http://127.0.0.1:7125/printer/info
+sed -n '1,100p' ~/printer_data/config/klicky-z-calibration.cfg
+ls -ld ~/klipper/klippy/extras/z_calibration.py
+grep -nE 'z_calibration|CALIBRATE_Z|switch_offset|probe_nozzle_x|probe_nozzle_y'   ~/printer_data/config/klicky-z-calibration.cfg
+cd ~
+git -c http.version=HTTP/1.1 clone --depth 1 https://github.com/protoloft/klipper_z_calibration.git
+ls -lh ~/klipper_z_calibration/install.sh
+bash ~/klipper_z_calibration/install.sh
+ls -l ~/klipper/klippy/extras/z_calibration.py
+curl -sS http://127.0.0.1:7125/printer/info
+curl -sS 'http://127.0.0.1:7125/printer/objects/query?extruder&heater_bed'
+curl -sS -X POST   -H 'Content-Type: application/json'   -d '{"script":"QUERY_ENDSTOPS"}'   http://127.0.0.1:7125/printer/gcode/script
+curl -sS 'http://127.0.0.1:7125/printer/objects/query?query_endstops'
+grep -n -A 15 '^\[probe\]' ~/printer_data/config/printer.cfg
+grep -n -A 15 '^\[stepper_z\]' ~/printer_data/config/printer.cfg
+grep -nE '^\[safe_z_home\]|^\[homing_override\]|^\[gcode_macro G28\]|^pin:|^endstop_pin:'   ~/printer_data/config/printer.cfg   ~/printer_data/config/klicky-probe-for_Trident.cfg
+grep -n -A 25 '^\[bed_mesh\]' ~/printer_data/config/printer.cfg
+sed -n '645,730p' ~/printer_data/config/printer.cfg
+sed -n '1,95p' ~/printer_data/config/fluidd.cfg
+python3 - <<'PY'
+from pathlib import Path
+from datetime import datetime
+import shutil
+
+p = Path.home() / "printer_data/config/printer.cfg"
+s = p.read_text()
+
+start = "[gcode_macro PRINT_START]\n"
+end = "[exclude_object]\n"
+
+assert s.count(start) == 1, "PRINT_START 标记异常，已停止"
+assert s.count(end) == 1, "exclude_object 标记异常，已停止"
+assert s.index(start) < s.index(end), "配置结构异常，已停止"
+
+backup = p.with_name(
+    "printer.cfg.before-macro-" +
+    datetime.now().strftime("%Y%m%d-%H%M%S")
+)
+shutil.copy2(p, backup)
+
+new_macros = r'''[gcode_macro PRINT_START]
+description: Voron Trident 300 - automatic print preparation
+gcode:
+    {% if 'BED_TEMP' not in params or 'EXTRUDER_TEMP' not in params %}
+        {action_raise_error("PRINT_START requires BED_TEMP and EXTRUDER_TEMP")}
+    {% endif %}
+    {% set BED = params.BED_TEMP|float %}
+    {% set HOTEND = params.EXTRUDER_TEMP|float %}
+
+    M117 Heating bed
+    M140 S{BED}
+    M104 S0
+    M190 S{BED}
+
+    M117 Homing
+    G90
+    G28
+
+    M117 Z Tilt
+    Z_TILT_ADJUST
+
+    M117 Rehoming
+    G28
+
+    M117 Bed Mesh
+    BED_MESH_CLEAR
+    BED_MESH_CALIBRATE
+
+    M117 Z Calibration
+    CALIBRATE_Z
+
+    G90
+    G1 Z10 F1200
+    G1 X150 Y150 F6000
+
+    M117 Heating nozzle
+    M109 S{HOTEND}
+
+    G92 E0
+    M117 Printing
+
+
+[gcode_macro PRINT_END]
+description: Voron Trident 300 - safe print finish
+gcode:
+    {% set max_z = printer.toolhead.axis_maximum.z|float %}
+    {% set current_z = printer.toolhead.position.z|float %}
+    {% set z_lift = [5.0, max_z - current_z]|min %}
+    {% set z_lift = [0.0, z_lift]|max %}
+
+    M400
+    SAVE_GCODE_STATE NAME=END_PRINT_STATE
+
+    M83
+    {% if printer.extruder.can_extrude %}
+        G1 E-2 F1800
+    {% endif %}
+
+    {% if 'xyz' in printer.toolhead.homed_axes %}
+        G91
+        {% if z_lift > 0 %}
+            G1 Z{z_lift} F1200
+        {% endif %}
+    {% endif %}
+
+    RESTORE_GCODE_STATE NAME=END_PRINT_STATE MOVE=0
+
+    M104 S0
+    M140 S0
+    M106 S0
+
+    M117 Finished
+
+
+'''
+
+i = s.index(start)
+j = s.index(end)
+
+p.write_text(s[:i] + new_macros + s[j:])
+print("两个宏已替换")
+print("原配置备份：", backup)
+PY
+
+sudo systemctl restart klipper
+sleep 5
+curl -sS http://127.0.0.1:7125/printer/info
+sleep 10
+curl -sS http://127.0.0.1:7125/printer/info
+sleep 10
+curl -sS http://127.0.0.1:7125/printer/info
+echo "===== Klipper 状态 ====="
+curl -sS http://127.0.0.1:7125/printer/info
+echo
+echo "===== 已保存的 Z 限位值 ====="
+grep -n -A 5 '^\#\*# \[stepper_z\]' ~/printer_data/config/printer.cfg
+grep -RniE 'pressure_advance|SET_PRESSURE_ADVANCE' ~/printer_data/config/ --include='*.cfg'
+echo "===== 当前Z限位保存值 ====="
+grep -n -A 3 '^\#\*# \[stepper_z\]' ~/printer_data/config/printer.cfg
+echo "===== 自动Z校准及Z偏移命令 ====="
+grep -RniE 'SET_GCODE_OFFSET|CALIBRATE_Z|SET_KINEMATIC_POSITION' ~/printer_data/config/ --include='*.cfg' --exclude='printer-*.cfg'
+[200~echo "===== Klicky 初始化与Z偏移 ====="
+sed -n '90,130p' ~/printer_data/config/klicky-probe-for_Trident.cfg
+echo "===== Klicky Z归零处理1 ====="
+sed -n '185,245p' ~/printer_data/config/klicky-probe-for_Trident.cfg
+echo "===== Klicky Z归零处理2 ====="
+sed -n '535,575p' ~/printer_data/config/klicky-probe-for_Trident.cfg
+echo "===== Klicky Z归零处理3 ====="
+sed -n '635,680p' ~/printer_data/config/klicky-probe-for_Trident.cfg~
+sed -n '575,685p' ~/printer_data/config/klicky-probe-for_Trident.cfg
+grep -n -A 32 '^\[stepper_z\]' ~/printer_data/config/printer.cfg
+grep -RniE '^\[homing_override\]|^\[safe_z_home\]|^\[stepper_z\]|^\[z_tilt\]|^\[bed_mesh\]' ~/printer_data/config/ --include='*.cfg' --exclude='printer-*.cfg'
+[200~sed -n '510,595p' ~/printer_data/config/printer.cfg~
+sed -n '510,595p' ~/printer_data/config/printer.cfg
+grep -n '^\[include' ~/printer_data/config/printer.cfg
+sed -n '475,535p' ~/printer_data/config/klicky-probe-for_Trident.cfg
+grep -niE 'duplicate|homing_override|config error|move out of range|must home axis' ~/printer_data/logs/klippy.log | tail -n 40
+curl -s 'http://127.0.0.1:7125/printer/objects/query?configfile' | python3 -c 'import sys,json; d=json.load(sys.stdin); c=d.get("result",{}).get("status",{}).get("configfile",{}).get("config",{}); print(json.dumps(c.get("homing_override",{}),indent=2,ensure_ascii=False))'
+grep -RniE 'z_endstop_x|z_endstop_y|safe_z:|enable_z_hop:' ~/printer_data/config/ --include='*.cfg' --exclude='printer-*.cfg'
+cp ~/printer_data/config/printer.cfg ~/printer_data/config/printer.cfg.backup-20261014
+sed -n '1,90p' ~/printer_data/config/klicky-probe-for_Trident.cfg
+sed -n '645,725p' ~/printer_data/config/printer.cfg
+BED_MESH_OUTPUT
+QUERY_ENDSTOPS
+curl -s 'http://127.0.0.1:7125/printer/objects/query?gcode_move' | python3 -m json.tool
+cp ~/printer_data/config/klicky-probe-for_Trident.cfg ~/printer_data/config/klicky-probe-for_Trident.cfg.bak
+nano ~/printer_data/config/klicky-probe-for_Trident.cfg
+grep -n -C 3 'SET_GCODE_OFFSET' ~/printer_data/config/printer.cfg
+grep -n '^\[homing_override\]' ~/printer_data/config/printer.cfg
+grep -A 2 '^\#\*# \[stepper_z\]' ~/printer_data/config/printer.cfg

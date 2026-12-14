@@ -1,0 +1,14 @@
+[Unit]
+Description=CAN0 setup (gs_usb, 1Mbit) for Klipper
+After=network-pre.target
+Before=klipper.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/ip link set can0 down
+ExecStart=/usr/sbin/ip link set can0 type can bitrate 1000000
+ExecStart=/usr/sbin/ip link set can0 txqueuelen 1024 up
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

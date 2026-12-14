@@ -1,0 +1,15 @@
+# 敏感 / 无关文件
+moonraker.uuid
+*.key
+*.pem
+printer_data/comms/
+printer_data/logs/
+printer_data/database/
+gcodes/
+*.log
+
+# 系统噪音
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
