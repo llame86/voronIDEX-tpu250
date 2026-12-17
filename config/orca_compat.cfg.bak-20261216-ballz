@@ -1,0 +1,112 @@
+#####################################################################
+#  OrcaSlicer 兼容层（START_PRINT / END_PRINT / 层变更 / 延时摄影）
+#
+#  切片器机器开始 G 代码保持一行即可：
+#    START_PRINT EXTRUDER_TEMP={first_layer_temperature[0]},{first_layer_temperature[1]} ...
+#
+#  说明：Orca 生成的 gcode 里【没有】M104/M109 加热指令，
+#        全部靠这个宏来预热，所以宏必须自己先把温度设上。
+#####################################################################
+
+[gcode_macro START_PRINT]
+description: OrcaSlicer 开始宏：解析参数 -> 热床 -> 归零 -> IDEX 主模式 -> 热态调平 -> 网格 -> 选头 -> 加热 -> 擦嘴划线
+gcode:
+    # ===== 1. 解析 Orca 参数（双喷头温度是 "220,220" 这样的逗号串）=====
+    {% set et = (params.EXTRUDER_TEMP|default("0,0")).split(",") %}
+    {% set t0f = et[0]|float|round(0)|int %}
+    {% set t1f = (et[1] if et|length > 1 else et[0])|float|round(0)|int %}
+    {% set bed = params.BED_TEMP|default(0)|float|round(0)|int %}
+    {% set init = params.INITIAL_TOOL|default(0)|int %}
+    {% set layers = params.TOTAL_LAYER_COUNT|default(0)|int %}
+    {% if init < 0 or init > 1 %}
+        {% set init = 0 %}
+    {% endif %}
+    {% set t_init = (t1f if init == 1 else t0f) %}
+    {action_respond_info("START_PRINT: 热床 %d°C / T0 %d°C / T1 %d°C / 初始工具 T%d / 共 %d 层" % (bed, t0f, t1f, init, layers))}
+    {% if bed <= 0 %}
+        {action_respond_info("警告：BED_TEMP 缺失或为 0，本次不加热热床")}
+    {% endif %}
+    {% if t_init <= 0 %}
+        {action_respond_info("警告：初始工具 T%d 温度为 0，请检查切片器温度设置" % init)}
+    {% endif %}
+
+    # ===== 2. 复位状态，热床先升温（与归零并行，省时间）=====
+    M107
+    M104 S0 T0
+    M104 S0 T1
+    {% if bed > 0 %}
+        M140 S{bed}
+    {% endif %}
+
+    # ===== 3. 无条件全归零 =====
+    # 打印开始必须重新建立坐标系，不能依赖 homed_axes 的历史状态：
+    # 上次打印留下的 xyz、手动推过滑车、点过"关闭电机"，都可能让坐标是错的。
+    G28
+
+    # ===== 4. IDEX 主模式（必须放在归零之后）=====
+    # 从 COPY/MIRROR 切回 PRIMARY 时 Klipper 要求 X 已归零，
+    # 这条若放在 G28 之前会直接抛 "Must home axis first" 中断整个开始流程，
+    # 现象就是"开始打印不加热、不动作"。
+    M605 S1
+
+    # ===== 5. 等热床到温，再调平 =====
+    # 必须先热后调：冷床调平，热起来床面会变形，前一次调平就白做了。
+    {% if bed > 0 %}
+        M190 S{bed}
+    {% endif %}
+    Z_TILT_ADJUST
+
+    # ===== 6. 探针一致性：先把要用的头带到 150°C 再扫网格 =====
+    STATUS_MESHING
+    M109 S150 T{init}
+
+    # ===== 7. 自适应网格 =====
+    # PROFILE 省略时 Klipper 默认就是 default，这里显式写出来，便于以后换命名配置。
+    BED_MESH_CALIBRATE ADAPTIVE=1 PROFILE="default"
+    # 扫描时热床被临时关掉，扫完补回温度，保证首层附着
+    {% if bed > 0 %}
+        M190 S{bed}
+    {% endif %}
+
+    # ===== 8. 选初始头（T0/T1 宏自带停车与 XYZ 偏移设置）=====
+    {% if init == 1 %}
+        T1
+    {% else %}
+        T0
+    {% endif %}
+
+    # ===== 9. 加热到首层温度 =====
+    STATUS_HEATING
+    M109 S{t_init} T{init}
+    STATUS_READY
+
+    # ===== 10. 擦嘴 + 划线 =====
+    _NOZZLE_WIPE
+    PURGE_TOOL T={init}
+
+    # ===== 11. 另一头待机防滴（只有它也设置了几百的温度才会加热）=====
+    {% if init == 1 and t0f > 160 %}
+        M104 S150 T0
+    {% elif init == 0 and t1f > 160 %}
+        M104 S150 T1
+    {% endif %}
+    STATUS_PRINTING
+    {action_respond_info("START_PRINT 完成，开始打印")}
+
+
+[gcode_macro END_PRINT]
+description: OrcaSlicer 结束宏 -> 转调本机 print_end
+gcode:
+    PRINT_END
+
+
+[gcode_macro _ON_LAYER_CHANGE]
+description: Orca 层变更占位（未定义会报 Unknown command 导致打印中断）
+gcode:
+    G4 P0
+
+
+[gcode_macro TIMELAPSE_TAKE_FRAME]
+description: Orca 延时摄影占位（装了 moonraker-timelapse 后请删除本段）
+gcode:
+    G4 P0

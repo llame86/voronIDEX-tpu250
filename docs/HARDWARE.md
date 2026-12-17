@@ -16,7 +16,7 @@ square_corner_velocity: 10.0
 
 - X：`-50 → 300`（`stepper_x` + `dual_carriage`）
 - Y：`-1 → 250`（`stepper_y` + `stepper_y1`，双 Y 电机）
-- Z：`-4 → 250`，三 Z（`stepper_z` / `z1` / `z2`），`probe:z_virtual_endstop`
+- Z：`-4 → 250`，三 Z（`stepper_z` / `z1` / `z2`）；**2026-12-16 起 `stepper_z.endstop_pin: ^PG10`（小球对刀器开关）**，`position_endstop = 1.100`（小球触发时喷嘴距床面，实测），`homing_speed 5 / second_homing_speed 2 / homing_retract_dist 2`
 
 ## 2. 步进驱动（全部 TMC2209 UART）
 
@@ -85,12 +85,14 @@ X 轴限位：`EBBCanL:gpio24`；右头（dual_carriage）限位：`EBBCanR:PB6`
 
 - **IDEX / 双头**（`IDEX_mode.cfg`）：`DC_VARS`、`T0`、`T1`、`_SWAP_T0`、`_SWAP_T1`、`_PARK_TOOL`、`_NOZZLE_SCRUB`、`M605`、`ACTIVATE_PRIMARY_MODE`、`ACTIVATE_COPY_MODE`、`ACTIVATE_MIRROR_MODE`
 - **对刀 / 偏移**（`nozzle_align.cfg`）：`CALIBRATE_TOOL_OFFSETS`、`BALL_APPROACH`、`BALL_GO`、`BALL_QUERY`、`APPLY_LAST_TOOL_OFFSET`、`_APPLY_LAST_RESULT`、`X_offset_increase01` 等一组微调宏、`save_offsets_to_disk`、`display_current_offsets`
-- **打印流程**：`START_PRINT`、`END_PRINT`、`_ON_LAYER_CHANGE`、`TIMELAPSE_TAKE_FRAME`（`ktamv-macros.cfg`）
+- **小球 Z 归零 / 床距标定**（2026-12-16 新增）：`BALL_Z_CALIBRATE`（标定 `stepper_z.position_endstop`）、`_BALL_CENTER_SAVE`（`TOOL_LOCATE_SENSOR` 球心写回 `_BALL.x/y` 并存 `idex-variables.cfg` 的 `ball_x/ball_y`）、`delayed_gcode _load_ball_center`（开机 3.5s 恢复球心）；`homing_override` 的 Z 归零 = T0 150°C + `_NOZZLE_WIPE` + 两次压球 `G28 Z0`
+- **打印流程**：`START_PRINT`（含 `Z_TILT_ADJUST` 后 `G28 Z0` 复压小球）、`END_PRINT`、`_ON_LAYER_CHANGE`、`TIMELAPSE_TAKE_FRAME`（`ktamv-macros.cfg`）
 - **KTAMV 摄像头找喷嘴中心**：`CALIB_CAMERA_KTAMV`、`FIND_NOZZLE_CENTER_KTAMV`、`SET_ORIGIN_KTAMV`、`GET_OFFSET_KTAMV`、`PRINT_OFFSET_KTAMV`、`START_PREVIEW_KTAMV`
 - **灯光**（`SB_leds.cfg` / `led_effect.cfg`）：16 + 1 个灯效宏
 - **其他**：`G32`（printer.cfg 内自定义）、`M106/M107`、`_SET_PRINT_FANS_SPEED`、`PID_CALIBRATE`、`Z_TILT_ADJUST`、`BED_MESH_CALIBRATE` 的覆盖版本
 - **Orca 兼容层**（`orca_compat.cfg`）：4 个宏，供切片软件调用
-- **KlipperScreen**（`KlipperScreen.conf`）：更多设置 面板内挂 `小球对刀`、`对刀定位预览`、`对刀探针状态`、`关闭电机` 四个按钮；语言 `zh_CN`；`[graph Printer]` 隐藏 `temperature_fan core_fan`
+- **KlipperScreen**（`KlipperScreen.conf`）：更多设置 面板内挂 `小球对刀`、`对刀定位预览`、`对刀探针状态`、**`小球-床距标定`（`panel: zcalibrate`，2026-12-16 起替代原 Z 偏移校准）**、`关闭电机`；语言 `zh_CN`；`[graph Printer]` 隐藏 `temperature_fan core_fan`、`extruder`
+- **KlipperScreen 本地源码改动**（`plugins/KlipperScreen/`）：`panels/zcalibrate.py`（重写）、`screen.py`、`panels/job_status.py`，恢复时必须覆盖到 `~/KlipperScreen/`
 
 ## 9. MCU
 

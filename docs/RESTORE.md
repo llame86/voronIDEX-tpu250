@@ -111,6 +111,21 @@ ls ~/klipper/klippy/extras/ | grep -E "tool|autotune|cartographer|led_effect|mul
 
 ---
 
+## 步骤 4b · 还原 KlipperScreen 的本地修改（2026-12-16 起必须）
+
+```bash
+# 三个被改过的文件（相对锁定 commit f2eb6919）
+cp -a /media/pi/USB/voronIDEX-tpu250/plugins/KlipperScreen/screen.py            ~/KlipperScreen/screen.py
+cp -a /media/pi/USB/voronIDEX-tpu250/plugins/KlipperScreen/panels/job_status.py ~/KlipperScreen/panels/job_status.py
+cp -a /media/pi/USB/voronIDEX-tpu250/plugins/KlipperScreen/panels/zcalibrate.py ~/KlipperScreen/panels/zcalibrate.py
+sudo systemctl restart KlipperScreen    # 仅新设备恢复时执行
+# 或者用补丁：cd ~/KlipperScreen && git apply .../plugins/KlipperScreen/klipperscreen-f2eb6919-changes.patch
+```
+
+不改这三个文件的话：KlipperScreen 里「小球-床距标定」面板打不开 / 仍发旧的 Z 校准指令。详见 [`plugins/KlipperScreen/README.md`](../plugins/KlipperScreen/README.md)。
+
+---
+
 ## 步骤 5 · 还原系统级配置
 
 ```bash
@@ -224,17 +239,20 @@ Klipper 启动成功后的自查清单：
 
 ## 步骤 9 · 校准顺序（务必按顺序）
 
+> **2026-12-16 起 Z 归零走小球开关 `^PG10`**，第 4 步之后请用 `BALL_Z_CALIBRATE`（KlipperScreen「小球-床距标定」面板）确定 `stepper_z.position_endstop`，不要再套用 Cartographer 的 Z offset 流程。
+
 1. `PID_CALIBRATE HEATER=heater_bed TARGET=60` → `SAVE_CONFIG`
 2. `PID_CALIBRATE HEATER=extruder TARGET=200` → `SAVE_CONFIG`
 3. `PID_CALIBRATE HEATER=extruder1 TARGET=200` → `SAVE_CONFIG`
 4. `Z_TILT_ADJUST`（先 `G28`），确认三个 Z 点位置与 `z_positions` 一致
-5. Cartographer：`CARTOGRAPHER_CALIBRATE` → `SAVE_CONFIG`（touch 模式，注意喷嘴温度限制 180℃）
-6. `BED_MESH_CALIBRATE` 生成网床
-7. 输入整形：`SHAPER_CALIBRATE`（左右头分别用 `adxl345` / `adxl345 R`，可加 `AXIS=`）
-8. **双头对刀**：`BALL_APPROACH` 预览 → 确认喷嘴正对小球 → `CALIBRATE_TOOL_OFFSETS` → `save_offsets_to_disk`
-9. 打第一层测试件，微调 Z offset
+5. **小球-床距标定**：`BALL_Z_CALIBRATE`（或面板按钮）→ 面板 TESTZ 把喷嘴降到刚好接触床面 → 接受 → `SAVE_CONFIG`（本机实测值 `position_endstop = 1.100`）
+6. Cartographer：`CARTOGRAPHER_CALIBRATE` → `SAVE_CONFIG`（touch 模式，注意喷嘴温度限制 180℃）
+7. `BED_MESH_CALIBRATE` 生成网床
+8. 输入整形：`SHAPER_CALIBRATE`（左右头分别用 `adxl345` / `adxl345 R`，可加 `AXIS=`）
+9. **双头对刀**：`BALL_APPROACH` 预览 → 确认喷嘴正对小球 → `CALIBRATE_TOOL_OFFSETS` → `save_offsets_to_disk`
+10. 打第一层测试件，微调 Z offset / `t1_offset_z`
 
-> 第 8 步依赖 `nozzle_align.cfg` 里的小球坐标与相机参数（KTAMV 段），若相机位置变了，需重新 `CALIB_CAMERA_KTAMV`。
+> 第 9 步依赖 `nozzle_align.cfg` 里的小球坐标（`_BALL.x/y`，若 `idex-variables.cfg` 里有 `ball_x/ball_y` 会自动恢复）与相机参数（KTAMV 段），若相机位置变了，需重新 `CALIB_CAMERA_KTAMV`。小球物理位置动过之后，把 `_BALL.z` 按实测改写（本机 2026-12-15 对刀器下降 3mm：`4.0 → 1.0`）。
 
 ---
 

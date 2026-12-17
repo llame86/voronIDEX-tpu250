@@ -50,8 +50,9 @@ CAN 由 USB `gs_usb`（Geschwister Schneider / CANable 类）适配器提供，�
 - 双热端：`extruder`(左, EBB36/EBBCanL) + `extruder1`(右, EBBCanR)，各配 ADXL345 用于输入整形
 - 调平：Cartographer CAN 探针（`[cartographer]`，`calibration_method: touch`）
 - 对刀：`nozzle_align.cfg` + KlipperScreen 中文"小球对刀"菜单（`CALIBRATE_TOOL_OFFSETS` / `BALL_APPROACH` / `BALL_QUERY`）
+- **Z 归零（2026-12-16 起）**：`stepper_z` 的 `endstop_pin` 由 `probe:z_virtual_endstop` 改为小球对刀器实体开关 `^PG10`，`position_endstop` 即"小球触发时喷嘴距床面"；`homing_override` 里 Z 归零改为 T0 加热 150°C + 擦嘴 + 小球两次压球；KlipperScreen 新面板"小球-床距标定"（`BALL_Z_CALIBRATE`）负责标定并 `SAVE_CONFIG`
 
-详细引脚与宏清单见 [`docs/HARDWARE.md`](docs/HARDWARE.md)。
+详细引脚与宏清单见 [`docs/HARDWARE.md`](docs/HARDWARE.md)，版本变更见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。
 
 ---
 
@@ -74,15 +75,30 @@ voronIDEX-tpu250/
 │   └── _archive-20261212-201024/  # 打印机上 20261212-201024.zip 的解包内容
 ├── plugins/
 │   ├── klipper/klippy/extras/   # 15 个自定义/第三方 Klipper 模块 → ~/klipper/klippy/extras/
-│   └── klipper_z_calibration/   # protoloft/klipper_z_calibration 源码（z_calibration.py）
+│   ├── klipper_z_calibration/   # protoloft/klipper_z_calibration 源码（z_calibration.py）
+│   └── KlipperScreen/           # 改过的 screen.py / panels/job_status.py / panels/zcalibrate.py
+│                                # + klipperscreen-f2eb6919-changes.patch（相对锁定版本的 diff）
 ├── systemd/                     # klipper / moonraker / KlipperScreen 服务单元 + *.env
 ├── system/                      # can0-setup.service、nginx(fluidd)、dhcpcd.conf、/etc/modules
 ├── boot/                        # /boot/firmware/config.txt、cmdline.txt
 ├── local-scripts/               # 机器上 ~/ 的调试脚本（CAN 抓包、床网校验、校零辅助等）
-├── docs/                        # 恢复手册、硬件清单、依赖锁定、运行快照
+│                                # + cartographer_calib_20261215/（Cartographer 温度标定 CSV）
+├── docs/                        # 恢复手册、硬件清单、更新日志、依赖锁定、运行快照、MANIFEST
 ├── restore.sh                   # 半自动恢复脚本（带 --dry-run）
 └── README.md
 ```
+
+### `plugins/KlipperScreen/` 三个改过的文件
+
+原机 `~/KlipperScreen` 在 `f2eb6919` 之上有本地修改（**未提交**），恢复时要覆盖回去：
+
+| 文件 | 改动 |
+|---|---|
+| `panels/zcalibrate.py` | **重写**：改成"小球-床面距离标定"面板，开始标定发 `BALL_Z_CALIBRATE`，用 TESTZ 手动对零后接受并 SAVE_CONFIG |
+| `screen.py` | 面板路由/交互配套改动 |
+| `panels/job_status.py` | Z offset 显示/保存相关小改 |
+
+`klipperscreen-f2eb6919-changes.patch` 是针对锁定 commit `f2eb6919` 的完整 `git diff`，也可用 `git apply` 还原（详见 `plugins/KlipperScreen/README.md`）。
 
 ### `plugins/klipper/klippy/extras/` 自定义模块清单
 
@@ -106,7 +122,7 @@ voronIDEX-tpu250/
 
 1. 新卡刷 Raspberry Pi OS（Debian 13 / trixie），建用户 `pi`；
 2. 用 KIAUH 装 Klipper / Moonraker / Fluidd / KlipperScreen，并 **checkout 到上表锁定的 commit**；
-3. 还原 `config/` 到 `~/printer_data/config/`，`plugins/klipper/klippy/extras/*` 到 `~/klipper/klippy/extras/`；
+3. 还原 `config/` 到 `~/printer_data/config/`，`plugins/klipper/klippy/extras/*` 到 `~/klipper/klippy/extras/`，`plugins/KlipperScreen/` 三个文件覆盖到 `~/KlipperScreen/` 对应位置；
 4. 安装 `can0-setup.service`、nginx 站点、`/etc/modules`、`boot/config.txt` 差异项；
 5. 重建 python 环境依赖（`docs/pip-freeze-*.txt`），`systemctl enable --now can0-setup klipper moonraker KlipperScreen`。
 
@@ -127,12 +143,34 @@ voronIDEX-tpu250/
 
 ---
 
+## 更新记录
+
+| 提交 | 日期 | 内容 |
+|---|---|---|
+| 本次更新 | 2026-12-17 | **更新了小球 Z 归零**：Z 归零改用小球对刀器开关 `^PG10`（`stepper_z.endstop_pin`），新增 `BALL_Z_CALIBRATE` / `_BALL_CENTER_SAVE` / `_load_ball_center`，`homing_override` 改为 150°C 清嘴+两次压球，KlipperScreen 面板改为"小球-床距标定"，`START_PRINT` 增加复压小球，`PURGE_TOOL` 划线移到热床外，`_BALL` 球心改为可持久化（`ball_x/ball_y`），`t1_offset_*` 重新对刀。详见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md) |
+| `62a79946` | 2026-12-14 | 首次全量备份：config、15 个 klippy extras、z_calibration、systemd/nginx/boot、docs、restore.sh |
+
+---
+
 ## 五、维护建议
 
-- 每次改完 `printer.cfg` 系列配置后，把 `config/` 整目录重新提交一次，commit message 写清改了什么（例：`config: 调整 z_tilt z_positions`）。
+- 每次改完 `printer.cfg` 系列配置后，把 `config/` 整目录重新拉取并提交一次，commit message 写清改了什么（例：`更新了小球z归零`）。
 - **不要**把本仓库 clone 到打印机 SD 卡上再在卡上编辑——双向同步容易产生冲突；建议"改机器 → 拉回本地 → 提交"。
+- 推送步骤（本机执行）：
+
+```bash
+# 1) 拉取最新（覆盖本地工作区）
+python _tools/refresh.py
+# 2) 本地提交
+cd voronIDEX-tpu250 && git add -A && git commit -m "更新了小球z归零"
+# 3) 走 REST API 推送（新增 blob，父提交接在远端 main 上；需 GH_TOKEN）
+GH_TOKEN=<PAT> python _tools/api_push.py voronIDEX-tpu250 llame86 voronIDEX-tpu250 main
+```
+
+> 注意：`api_push.py` 每次推送都会把**整个工作区**作为新 tree 提交（父提交为远端 `main`），历史保留、旧文件不删；工作区里没有的文件不会出现在新 tree 里，所以别在本地随意删文件。
+
 - SD 卡不稳定：若出现 `klippy.log` 里 `Unable to open`、配置读取异常、突然只读，先换卡，再按 `docs/RESTORE.md` 恢复。
 
 ---
 
-*备份由 WorkBuddy 于 2026-12-14 通过 SSH 只读采集，全程未重启打印机、未修改打印机端文件。*
+*初始备份 2026-12-14 通过 SSH 只读采集；2026-12-17 增量更新（小球 Z 归零）。全程未重启打印机、未修改打印机端文件。*

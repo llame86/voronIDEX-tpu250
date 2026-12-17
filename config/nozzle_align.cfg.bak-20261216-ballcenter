@@ -1,0 +1,348 @@
+######################################################################
+#  NozzleAlign 小球对刀 —— T0/T1 偏移标定
+#
+#  硬件：NozzleAlign Ball Probe（上下两钢球 + 弹簧钢片）
+#        压下上球时两球导通 -> 就是个机械开关
+#  坐标：球顶 X=144.5  Y=238  Z=1（实测后只改 _BALL 里的变量）
+#  【2026-12-15】对刀器整体下降 3mm：球顶 Z 由 4.0 改为 1.0（X/Y/descend_z 不变）
+#  信号：主板 PG10
+#
+#  切换滑车用的仍是 IDEX_mode.cfg 里的 T0 / T1 宏，不引用 KTC 的 toolchanger。
+#  标定原理：T0 用喷嘴从四面「撞」小球夹出球心并记下触发高度，
+#            再让 T1 做同样动作，两次机器坐标之差就是两头的真实偏差。
+#
+#  【符号约定 —— 2026-12-12 修正】
+#    Klipper 的 SET_GCODE_OFFSET 只把增量加到 base_position，变换是
+#        机器坐标 = gcode 坐标 + homing_origin
+#    也就是「正偏移把喷头往 +X/+Y/+Z 推」（实测：T1 偏移 X=+1.203 时，
+#    G0 X144.5 的机器坐标变成 145.703）。
+#    记 d = 实测 T1 机器坐标 - T0 机器坐标 = n_T0 - n_T1（两喷嘴相对各自
+#    滑车的安装偏移之差），要让 T1 的喷嘴落到 T0 喷嘴同一物理点，须
+#        偏移量 o = d          ← 不是 -d
+#    旧代码写成 o = -d，符号反了：结果是 T1 相对 T0 在 X 差 2×1.31mm、
+#    Y 差 2×1.16mm、Z 低 2×0.17mm —— 就是"T1 明显偏低、XY 大偏移"。
+#
+#  【2026-12-12 修改】采样容差放宽 + 超差自动重采 + 数值异常自动清嘴重测
+#    原因：Y+ 方向 5 个采样点落在 237.152~237.233（漂移 0.081mm），
+#          超过旧值 samples_tolerance=0.05 直接抛
+#          "Probe samples exceed samples_tolerance" 中断整个对刀。
+######################################################################
+
+[gcode_macro _BALL]
+description: 小球对刀器坐标（球顶），改这里即可
+variable_x: 144.5
+variable_y: 238.0
+variable_z: 1.0
+variable_descend_z: 3.0
+variable_safe_z: 15.0
+gcode:
+    {action_respond_info("小球对刀器: X=%.2f Y=%.2f Z(球顶)=%.2f" % (printer["gcode_macro _BALL"].x, printer["gcode_macro _BALL"].y, printer["gcode_macro _BALL"].z))}
+
+#  pin 极性：实测用 ^!PG10 时，探针未压就报 TRIGGERED，
+#  说明触点是接 GND 的干接点（常态被上拉为高电平），
+#  因此正确写法是不反相的 ^PG10：常态 open、压下 TRIGGERED。
+#  若接好后按压仍无变化，先查线（PG10 ↔ GND 是否导通）。
+#
+#  采样参数说明（tools_calibrate 源码 run_probe 逻辑）：
+#    samples_tolerance          5~7 个点的 max-min 上限，超了要重采
+#    samples_tolerance_retries  超差时清空重采的次数（0 = 一超差就直接报错）
+#  机械开关回差实测 0.05~0.09mm，旧配置 0.05 太严，故放到 0.10 并允许重采 3 次。
+[tools_calibrate]
+pin: ^PG10
+travel_speed: 20
+spread: 7
+lower_z: 1.0
+speed: 2
+lift_speed: 4
+final_lift_z: 6
+sample_retract_dist: 2
+samples: 7
+samples_tolerance: 0.10
+samples_tolerance_retries: 3
+samples_result: median
+
+[gcode_macro _APPLY_LAST_RESULT]
+description: 把最近一次 TOOL_CALIBRATE_TOOL_OFFSET 的结果换算成偏移并落盘（带异常保护）
+gcode:
+    {% set apply = params.APPLY|default(1)|int %}
+    {% set dx = printer.tools_calibrate.last_x_result|float %}
+    {% set dy = printer.tools_calibrate.last_y_result|float %}
+    {% set dz = printer.tools_calibrate.last_z_result|float %}
+    # 偏移量 = 实测差值本身（见文件头【符号约定】）
+    {% set ox = dx %}
+    {% set oy = dy %}
+    {% set oz = dz %}
+    {% set dcvars = printer["gcode_macro DC_VARS"] %}
+    # 本宏运行时仍停在 T1，此刻 homing_origin.z = base_z + 旧 offset_z。
+    # 先把 Z 基准（床/探针给出的那条 T0 基准线）解出来，写新偏移后再落回去，
+    # 否则每次标定都会把 base_z 带偏 (新旧偏移之差)，误差逐次累积。
+    {% set base_z = printer.gcode_move.homing_origin.z|float - dcvars.offset_z|float %}
+    {action_respond_info("实测 T1-T0: dX=%.3f  dY=%.3f  dZ=%.3f" % (dx, dy, dz))}
+    {action_respond_info("换算偏移量: offset_x=%.3f  offset_y=%.3f  offset_z=%.3f  (base_z=%.3f)" % (ox, oy, oz, base_z))}
+    {% set zero = (dx|abs < 0.002) and (dy|abs < 0.002) and (dz|abs < 0.002) %}
+    {% set crazy = (dx|abs > 20.0) or (dy|abs > 20.0) or (dz|abs > 5.0) %}
+    {% if zero or crazy %}
+        {action_respond_info("结果异常（三项全零或超出合理范围），本次不写入，原有偏移保持不变")}
+        {action_respond_info("排查：小球探针是否在平移前就被压下 / 探针接线 / 球顶坐标 _BALL")}
+    {% elif apply %}
+        SET_GCODE_VARIABLE MACRO=DC_VARS VARIABLE=offset_x VALUE={ox|round(3)}
+        SET_GCODE_VARIABLE MACRO=DC_VARS VARIABLE=offset_y VALUE={oy|round(3)}
+        SET_GCODE_VARIABLE MACRO=DC_VARS VARIABLE=offset_z VALUE={oz|round(3)}
+        SAVE_OFFSETS_TO_DISK
+        # T1 仍在使用中：用新偏移重新落一次，并把 Z 基准恢复成 base_z
+        SET_GCODE_OFFSET X={ox|round(3)} Y={oy|round(3)} Z={(base_z + oz)|round(3)} MOVE=1
+        {action_respond_info("已写入 DC_VARS 并保存到 idex-variables.cfg")}
+    {% else %}
+        {action_respond_info("APPLY=0：仅测量，未写入偏移")}
+    {% endif %}
+
+[gcode_macro APPLY_LAST_TOOL_OFFSET]
+description: 手动跑过 TOOL_CALIBRATE_TOOL_OFFSET 之后，用它把结果落盘（不做测量）
+gcode:
+    _APPLY_LAST_RESULT APPLY=1
+
+# ---------------------------------------------------------------------------
+#  _NOZZLE_WIPE —— 低温擦嘴（不挤料）
+#  用途：CALIBRATE_TOOL_OFFSETS 降到 150°C 之后、去小球之前调用，
+#        T0 在左端极限、T1 在右端极限，各做 2~SPAN mm 的往复把残料拖掉。
+#  与 IDEX_mode.cfg 的 _NOZZLE_SCRUB 的区别：
+#    - 不执行 purge（本机 purge_length=0，本来也不出料）
+#    - 不受 purge_temp_min(170°C) 限制，150°C 也能动作
+#  可选参数：SPAN=10  PASSES=5  Z=（给了就先降到该 Z，默认不改 Z）
+# ---------------------------------------------------------------------------
+[gcode_macro _NOZZLE_WIPE]
+description: 低温擦嘴：当前工具头在本端极限位置 2~SPAN mm 往复（不挤料，150°C 可用）
+gcode:
+    {% set dcvars = printer["gcode_macro DC_VARS"] %}
+    {% set park = dcvars.park_distance|float %}
+    {% set span = params.SPAN|default(10)|float %}
+    {% set passes = params.PASSES|default(dcvars.scrubs)|int %}
+    # 喷嘴偏移补偿：G1 用的 X 是 gcode 坐标，机器坐标 = gcode + homing_origin.x。
+    # 不扣掉当前偏移，T1 就会以 299+1.295=300.295 冲出 position_max=300。
+    {% set off_x = printer.gcode_move.homing_origin.x|float %}
+    {% if printer.toolhead.extruder == 'extruder1' %}
+        {% set edge = printer.configfile.config.dual_carriage.position_max|float - park - off_x %}
+        {% set sgn = -1.0 %}
+        {% set temp = printer.extruder1.temperature %}
+    {% else %}
+        {% set edge = printer.configfile.config.stepper_x.position_min|float + park - off_x %}
+        {% set sgn = 1.0 %}
+        {% set temp = printer.extruder.temperature %}
+    {% endif %}
+    {% set near = edge + sgn * 2.0 %}
+    {% set far = edge + sgn * span %}
+    G90
+    {% if params.Z is defined %}
+        G0 Z{params.Z|float} F3000
+    {% endif %}
+    G1 X{edge|round(2)} F{dcvars.prep_spd_xy}
+    G1 X{near|round(2)} F{dcvars.feedrate}
+    G4 P300
+    {% for i in range(passes) %}
+        G1 X{far|round(2)} F{dcvars.feedrate}
+        G1 X{near|round(2)} F{dcvars.feedrate}
+    {% endfor %}
+    G1 X{edge|round(2)} F{dcvars.prep_spd_xy}
+    {action_respond_info("低温擦嘴完成：%s端 X=%.1f  温度%.0fC  往返%d次" % ('右' if sgn < 0 else '左', edge, temp, passes))}
+
+[gcode_macro _BALL_MOVE_ABOVE]
+description: 把当前工具头移到小球正上方（先抬 Z 再平移）
+gcode:
+    {% set b = printer["gcode_macro _BALL"] %}
+    {% set cur_z = printer.toolhead.position.z|float %}
+    {% set safe_z = [b.z|float + b.safe_z|float, cur_z + 10.0]|max %}
+    G90
+    G0 Z{safe_z|round(2)} F6000
+    G0 X{b.x|float} Y{b.y|float} F9000
+    G0 Z{(b.z|float + b.descend_z|float)|round(2)} F3000
+
+[gcode_macro BALL_GO]
+description: 只移动到小球上方，不标定（用于手动检查位置）
+gcode:
+    _BALL_MOVE_ABOVE
+
+[gcode_macro BALL_APPROACH]
+description: 归零后把 T0 移到小球上方 3mm（只定位不探测，用于肉眼确认）
+gcode:
+    G28
+    BED_MESH_CLEAR
+    T0
+    _BALL_MOVE_ABOVE
+
+# ---------------------------------------------------------------------------
+#  _BALL_MEASURE —— 单次 T1 侧测量
+#  HOT=1：先抬到 Z10，加热到 CLEAN_TEMP 用 _NOZZLE_SCRUB 擦（purge_length=0
+#         所以只擦不挤料），再降回探测温度用 _NOZZLE_WIPE 补一遍，然后测量。
+#  HOT=0：只做低温擦（150°C 可用），对应原来 CALIBRATE_TOOL_OFFSETS 的行为。
+# ---------------------------------------------------------------------------
+[gcode_macro _BALL_MEASURE]
+description: 单次 T1 测量（HOT=1 时先加热清嘴再降回探测温度）
+gcode:
+    {% set probe_temp = params.TEMP|default(150)|float %}
+    {% set clean_temp = params.CLEAN_TEMP|default(200)|float %}
+    {% set hot = params.HOT|default(0)|int %}
+    T1
+    G90
+    G0 Z10 F3000
+    {% if hot %}
+        M104 S{clean_temp} T1
+        M109 S{clean_temp} T1
+        _NOZZLE_SCRUB
+        M104 S{probe_temp} T1
+        M109 S{probe_temp} T1
+        _NOZZLE_WIPE
+    {% else %}
+        _NOZZLE_WIPE
+    {% endif %}
+    SET_GCODE_OFFSET X=0 Y=0
+    _BALL_MOVE_ABOVE
+    TOOL_CALIBRATE_TOOL_OFFSET
+
+# ---------------------------------------------------------------------------
+#  _BALL_CHECK_RETRY —— 数值校验 + 异常时清嘴重测（链式调用）
+#
+#  为什么用"链式调用"而不是 jinja 的 for 循环：
+#    Klipper 的 gcode_macro 是**先把整个 gcode 模板渲染成命令列表，再逐条执行**。
+#    所以 for 循环体内读 printer.tools_calibrate.last_*_result 拿到的是
+#    "渲染那一刻"的旧值，无法在测量之后判断。而宏调用（_BALL_MEASURE /
+#    自身）是在执行到那条命令时才渲染，此时 last_*_result 已是新值。
+#    因此递归调用是这里唯一能实现"测→判→重测"闭环的写法。
+#
+#  判据：
+#    zero  —— 三项全零，说明探针根本没被触发（接线/提前压下）
+#    crazy —— 超出合理范围（|dXY|>LIM_XY 或 |dZ|>LIM_Z）
+#    drift —— GUARD=1 且已有偏移不为 0 时，新结果与"当前偏移"相差过大
+#             （即 |dx - offset_x| > 1.5 / |dy - offset_y| > 1.5 / |dz - offset_z| > 0.4）
+#              符号说明：offset = d，所以正常情况下 dx ≈ offset_x，差值应接近 0
+# ---------------------------------------------------------------------------
+[gcode_macro _BALL_CHECK_RETRY]
+description: 校验对刀结果；数值异常时加热清嘴后重测，最多 MAX 次
+gcode:
+    {% set attempt = params.ATTEMPT|default(1)|int %}
+    {% set max_try = params.MAX|default(3)|int %}
+    {% set apply = params.APPLY|default(1)|int %}
+    {% set probe_temp = params.TEMP|default(150)|float %}
+    {% set clean_temp = params.CLEAN_TEMP|default(200)|float %}
+    {% set lim_xy = params.LIM_XY|default(20.0)|float %}
+    {% set lim_z = params.LIM_Z|default(5.0)|float %}
+    {% set guard = params.GUARD|default(1)|int %}
+    {% set dx = printer.tools_calibrate.last_x_result|float %}
+    {% set dy = printer.tools_calibrate.last_y_result|float %}
+    {% set dz = printer.tools_calibrate.last_z_result|float %}
+    {% set dcvars = printer["gcode_macro DC_VARS"] %}
+    {% set zero = (dx|abs < 0.002) and (dy|abs < 0.002) and (dz|abs < 0.002) %}
+    {% set crazy = (dx|abs > lim_xy) or (dy|abs > lim_xy) or (dz|abs > lim_z) %}
+    {% set has_old = (dcvars.offset_x|float)|abs > 0.001 or (dcvars.offset_y|float)|abs > 0.001 %}
+    {% set drift = guard and has_old and (((dx - dcvars.offset_x|float)|abs > 1.5) or ((dy - dcvars.offset_y|float)|abs > 1.5) or ((dz - dcvars.offset_z|float)|abs > 0.4)) %}
+    {action_respond_info("第 %d/%d 次测量: dX=%.3f  dY=%.3f  dZ=%.3f" % (attempt, max_try, dx, dy, dz))}
+    {% if zero or crazy or drift %}
+        {% if attempt < max_try %}
+            {action_respond_info("数值异常（%s）→ 加热到 %.0fC 清嘴后重测（第 %d 次）" % ('全零未触发' if zero else ('超出合理范围' if crazy else '偏离当前偏移'), clean_temp, attempt + 1))}
+            _BALL_MEASURE TEMP={probe_temp} CLEAN_TEMP={clean_temp} HOT=1
+            _BALL_CHECK_RETRY ATTEMPT={attempt + 1} MAX={max_try} APPLY={apply} TEMP={probe_temp} CLEAN_TEMP={clean_temp} LIM_XY={lim_xy} LIM_Z={lim_z} GUARD={guard}
+        {% else %}
+            {action_respond_info("重试 %d 次仍异常，本次不写入偏移，原有偏移保持不变" % attempt)}
+            {action_respond_info("排查方向：喷嘴端面挂料 / 小球弹簧片回差 / PG10 接线与共地 / _BALL 球顶坐标")}
+        {% endif %}
+    {% else %}
+        _APPLY_LAST_RESULT APPLY={apply}
+    {% endif %}
+
+[gcode_macro CALIBRATE_TOOL_OFFSETS]
+description: 小球对刀标定 T1 相对 T0 的 X/Y/Z 偏移（TEMP=探测温度，CLEAN_TEMP=擦嘴温度，RETRIES=异常重测次数，APPLY=0 只测不写）
+gcode:
+    {% set probe_temp = params.TEMP|default(150)|float %}
+    {% set clean_temp = params.CLEAN_TEMP|default(200)|float %}
+    {% set apply = params.APPLY|default(1)|int %}
+    {% set retries = params.RETRIES|default(3)|int %}
+    {% set dcvars = printer["gcode_macro DC_VARS"] %}
+    G28
+    BED_MESH_CLEAR
+    G90
+    G0 Z10 F3000
+
+    # ---- 1. 擦嘴：双嘴加热到 clean_temp，各自在轴端来回擦 ----
+    # 复用 IDEX_mode.cfg 的 _NOZZLE_SCRUB（T0 在最左、T1 在最右，1-20mm 往返 5 次）
+    # 该宏仅在 ≥ purge_temp_min(现在 170°C) 时才动作
+    {action_respond_info("擦嘴：双嘴 %.0f°C，T0 左端 x%d 次 / T1 右端 x%d 次" % (clean_temp, dcvars.scrubs|int, dcvars.scrubs|int))}
+    M104 S{clean_temp} T0
+    M104 S{clean_temp} T1
+    M109 S{clean_temp} T0
+    T0
+    M109 S{clean_temp} T1
+    T1
+
+    # ---- 2. 降到探测温度（低于 170 就不再擦嘴，避免再冒料）----
+    M104 S{probe_temp} T0
+    M104 S{probe_temp} T1
+    M109 S{probe_temp} T0
+    M109 S{probe_temp} T1
+
+    # ---- 3. T0：先在左端擦掉残料，再定位球心 ----
+    T0
+    _NOZZLE_WIPE
+    SET_GCODE_OFFSET X=0 Y=0
+    _BALL_MOVE_ABOVE
+    TOOL_LOCATE_SENSOR
+
+    # ---- 4. T1：擦嘴 + 测一次，再由 _BALL_CHECK_RETRY 校验/重测 ----
+    # 第 1 次用低温擦（HOT=0，跟原来一致、省时间）；
+    # 若数值异常，重试时由 _BALL_CHECK_RETRY 自动加热到 clean_temp 深度清嘴。
+    _BALL_MEASURE TEMP={probe_temp} CLEAN_TEMP={clean_temp} HOT=0
+    _BALL_CHECK_RETRY ATTEMPT=1 MAX={retries} APPLY={apply} TEMP={probe_temp} CLEAN_TEMP={clean_temp}
+
+    # ---- 收尾：切回 T0，关加热 ----
+    T0
+    M104 S0 T0
+    M104 S0 T1
+    {action_respond_info("--- 小球对刀结束 ---")}
+
+[gcode_macro BALL_QUERY]
+description: 查询小球对刀器状态（未压 open / 压下 TRIGGERED）
+gcode:
+    TOOL_CALIBRATE_QUERY_PROBE
+
+# ---------------------------------------------------------------------------
+#  BALL_Z_CALIBRATE —— 标定小球-床面距离（stepper_z position_endstop）
+#
+#  2026-12-16 起 stepper_z endstop_pin = ^PG10（小球开关），
+#  position_endstop 就是“小球触发时喷嘴距床面的高度”。
+#  KlipperScreen 的 Z偏移校准 面板(zcalibrate.py) 的“开始标定”发送本宏。
+#
+#  流程：
+#   1. 切 T0，清空 G-code X/Y/Z 偏移，清网格
+#   2. G28：X/Y 归零 → T0 加热 150°C → 擦嘴 → 小球开关两次压球定 Z
+#   3. Z_TILT_ADJUST：涡流探针把床面调平
+#   4. G28 Z0：先重新归零 X/Y（homing_override 自动做，保证压球点在球顶），
+      再用 150°C 清洁喷嘴复压小球，重建 Z=0
+#   5. 移到 bed_mesh zero_reference_position（默认 125,125）
+#   6. 降到 Z=position_endstop（球面触发高度，约离床 0.5mm）
+#   7. Z_ENDSTOP_CALIBRATE 进入手动对零：
+#        面板用 TESTZ 把喷嘴降到刚好接触床面，点“接受”
+#        Klipper 算出新的 position_endstop = 旧值 - 接触时的 Z
+#        再在弹窗确认 SAVE_CONFIG 重启生效
+# ---------------------------------------------------------------------------
+[gcode_macro BALL_Z_CALIBRATE]
+description: 标定小球-床面距离：150°C清嘴压球归零 → 调平 → 复压球 → 床面参考点 → 手动对零
+gcode:
+    {% set mesh = printer.configfile.config.bed_mesh %}
+    {% if 'zero_reference_position' in mesh %}
+        {% set ref = mesh.zero_reference_position.split(',') %}
+        {% set ref_x = ref[0]|float %}
+        {% set ref_y = ref[1]|float %}
+    {% else %}
+        {% set ref_x = 125.0 %}
+        {% set ref_y = 125.0 %}
+    {% endif %}
+    {% set p = printer.configfile.config.stepper_z.position_endstop|float %}
+    T0
+    SET_GCODE_OFFSET X=0 Y=0 Z=0 MOVE=0
+    BED_MESH_CLEAR
+    G28
+    Z_TILT_ADJUST
+    G28 Z0
+    G0 Z2 F1200
+    G0 X{ref_x} Y{ref_y} F9000
+    G0 Z{p} F600
+    RESPOND TYPE=echo MSG="{ "小球-床距标定：已到床面参考点 (%.1f, %.1f) Z=%.3f，用面板 Z 下移按钮让喷嘴刚好接触床面后点“接受”" % (ref_x, ref_y, p) }"
+    Z_ENDSTOP_CALIBRATE

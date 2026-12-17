@@ -1,0 +1,643 @@
+diff --git a/panels/job_status.py b/panels/job_status.py
+index 3982cf17..31612dc4 100644
+--- a/panels/job_status.py
++++ b/panels/job_status.py
+@@ -883,13 +883,21 @@ class Panel(ScreenPanel):
+             offset = self._printer.get_stat("gcode_move", "homing_origin")
+             self.zoffset = float(offset[2]) if offset else 0
+             if self.zoffset != 0:
++                z_uses_probe = False
++                if "stepper_z" in self._printer.get_config_section_list():
++                    z_uses_probe = "probe" in self._printer.get_config_section("stepper_z").get(
++                        "endstop_pin", ""
++                    )
+                 if "Z_OFFSET_APPLY_ENDSTOP" in self._printer.available_commands:
+                     self.buttons["button_grid"].attach(
+                         self.buttons["save_offset_endstop"], 0, 0, 1, 1
+                     )
+                 else:
+                     self.buttons["button_grid"].attach(Gtk.Label(), 0, 0, 1, 1)
+-                if "Z_OFFSET_APPLY_PROBE" in self._printer.available_commands:
++                if (
++                    z_uses_probe
++                    and "Z_OFFSET_APPLY_PROBE" in self._printer.available_commands
++                ):
+                     self.buttons["button_grid"].attach(
+                         self.buttons["save_offset_probe"], 1, 0, 1, 1
+                     )
+diff --git a/panels/zcalibrate.py b/panels/zcalibrate.py
+index 573180a8..3efa94d7 100644
+--- a/panels/zcalibrate.py
++++ b/panels/zcalibrate.py
+@@ -1,4 +1,15 @@
++# 小球-床面距离标定面板（重写自 KlipperScreen panels/zcalibrate.py）
++#
++# 背景：2026-12-16 起 stepper_z endstop_pin = ^PG10（小球对刀器实体开关），
++#       Klipper 的 stepper_z position_endstop 就是“小球触发时喷嘴距床面的距离”。
++#
++# 本面板替代原 Z Calibrate 面板：
++#   开始标定 -> 发送 BALL_Z_CALIBRATE（T0 加热 150°C + 清嘴 + 小球两次压球归零
++#               + 涡流调平 + 复压球 + 移到床面参考点 + 进入 Z_ENDSTOP_CALIBRATE）
++#   用户用 Z 上/下按钮（TESTZ）把喷嘴降到刚好接触床面，点“接受”
++#   Klipper 计算新的 stepper_z position_endstop，弹窗确认 SAVE_CONFIG 后重启生效。
+ import logging
++import time
+ 
+ import gi
+ 
+@@ -6,352 +17,272 @@ gi.require_version("Gtk", "3.0")
+ from gi.repository import Gtk, Pango
+ 
+ from ks_includes.screen_panel import ScreenPanel
+-from ks_includes.widgets.combo import ComboBoxPlus
+ 
+ 
+ class Panel(ScreenPanel):
+-    widgets = {}
+-    distances = [".01", ".05", ".1", ".5", "1", "5"]
+-    distance = distances[-2]
++    distances = ["0.01", "0.02", "0.05", "0.1", "0.25"]
++    distance = "0.05"
+ 
+     def __init__(self, screen, title):
+-        title = title or _("Z Calibrate")
++        title = title or "小球-床面距离标定"
+         super().__init__(screen, title)
+-        self.initialize_mesh_params()
+-        self.initialize_probe_params()
++        self.widgets = {}
++        self.busy = False
++        self.busy_since = 0.0
++        self.mp_active = False
++        self.mp_z = None
++        self.accepted_pending = False
++        self.saved_p = self._read_saved_p()
+         self.setup_ui()
++        self.activate()
+ 
+-    def initialize_mesh_params(self):
+-        self.mesh_min = []
+-        self.mesh_max = []
+-        self.mesh_radius = None
+-        self.mesh_origin = [0, 0]
+-        self.zero_ref = []
+-        if "BED_MESH_CALIBRATE" not in self._printer.available_commands:
+-            return
+-        mesh = self._printer.get_config_section("bed_mesh")
+-        if "mesh_radius" in mesh:
+-            self.mesh_radius = float(mesh["mesh_radius"])
+-            if "mesh_origin" in mesh:
+-                self.mesh_origin = self._csv_to_array(mesh["mesh_origin"])
+-        elif "mesh_min" in mesh and "mesh_max" in mesh:
+-            self.mesh_min = self._csv_to_array(mesh["mesh_min"])
+-            self.mesh_max = self._csv_to_array(mesh["mesh_max"])
+-        elif "min_x" in mesh and "min_y" in mesh and "max_x" in mesh and "max_y" in mesh:
+-            self.mesh_min = [float(mesh["min_x"]), float(mesh["min_y"])]
+-            self.mesh_max = [float(mesh["max_x"]), float(mesh["max_y"])]
+-        if "zero_reference_position" in self._printer.get_config_section("bed_mesh"):
+-            self.zero_ref = self._csv_to_array(mesh["zero_reference_position"])
+-
+-    def initialize_probe_params(self):
+-        self.z_hop_speed = 15.0
+-        self.z_hop = 5.0
+-        self.probe = self._printer.get_probe()
+-        if self.probe:
+-            self.x_offset = float(self.probe.get("x_offset", 0.0))
+-            self.y_offset = float(self.probe.get("y_offset", 0.0))
+-            self.z_offset = float(self.probe["z_offset"])
+-            if "sample_retract_dist" in self.probe:
+-                self.z_hop = float(self.probe["sample_retract_dist"])
+-            if "speed" in self.probe:
+-                self.z_hop_speed = float(self.probe["speed"])
+-        else:
+-            self.x_offset = 0.0
+-            self.y_offset = 0.0
+-            self.z_offset = 0.0
+-        logging.info(f"Offset X:{self.x_offset} Y:{self.y_offset} Z:{self.z_offset}")
++    def _read_saved_p(self):
++        try:
++            section = self._printer.get_config_section("stepper_z")
++            if not section:
++                return None
++            val = section.get("position_endstop")
++            return float(val) if val is not None else None
++        except Exception:
++            logging.exception("zcalibrate: cannot read stepper_z position_endstop")
++            return None
+ 
+     def setup_ui(self):
+-        self.widgets["zposition"] = Gtk.Label(label="Z: ?")
+-        self.widgets["zoffset"] = Gtk.Label(label="?")
+-
+-        pos = Gtk.Grid(row_homogeneous=True, column_homogeneous=True)
+-        pos.attach(self.widgets["zposition"], 0, 1, 2, 1)
+-
+-        if self.probe:
+-            pos.attach(Gtk.Label(label=_("Probe Offset") + ": "), 0, 2, 2, 1)
+-            pos.attach(Gtk.Label(label=_("Saved")), 0, 3, 1, 1)
+-            pos.attach(Gtk.Label(label=_("New")), 1, 3, 1, 1)
+-            pos.attach(Gtk.Label(label=f"{self.z_offset:.3f}"), 0, 4, 1, 1)
+-            pos.attach(self.widgets["zoffset"], 1, 4, 1, 1)
+-
+-        for label in pos.get_children():
+-            if isinstance(label, Gtk.Label):
+-                label.set_ellipsize(Pango.EllipsizeMode.END)
++        pos = Gtk.Grid(column_homogeneous=True, row_homogeneous=True)
++        self.widgets["saved"] = Gtk.Label(label="--")
++        self.widgets["current"] = Gtk.Label(label="Z: ?")
++        self.widgets["new"] = Gtk.Label(label="--")
++        rows = [
++            ("已保存小球-床距", self.widgets["saved"]),
++            ("当前 Z 位置", self.widgets["current"]),
++            ("接触后新床距", self.widgets["new"]),
++        ]
++        for r, (name, w) in enumerate(rows):
++            lbl = Gtk.Label(label=name)
++            lbl.set_halign(Gtk.Align.START)
++            lbl.set_hexpand(True)
++            w.set_halign(Gtk.Align.END)
++            w.set_ellipsize(Pango.EllipsizeMode.END)
++            pos.attach(lbl, 0, r, 1, 1)
++            pos.attach(w, 1, r, 1, 1)
++
++        self.status = Gtk.Label(label="")
++        self.status.set_line_wrap(True)
++        self.status.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
++        self.status.set_justify(Gtk.Justification.CENTER)
++        self.status.set_max_width_chars(44)
+ 
+         self.buttons = {
+-            "zpos": self._gtk.Button("z-farther", _("Raise Nozzle"), "color4"),
+-            "zneg": self._gtk.Button("z-closer", _("Lower Nozzle"), "color1"),
+-            "start": self._gtk.Button("resume", _("Start"), "color3"),
+-            "complete": self._gtk.Button("complete", _("Accept"), "color3"),
+-            "cancel": self._gtk.Button("cancel", _("Abort"), "color2"),
++            "start": self._gtk.Button("resume", "开始标定", "color3"),
++            "zpos": self._gtk.Button("z-farther", "Z 上移", "color4"),
++            "zneg": self._gtk.Button("z-closer", "Z 下移", "color1"),
++            "complete": self._gtk.Button("complete", "接受", "color3"),
++            "cancel": self._gtk.Button("cancel", "中止", "color2"),
+         }
+-
++        self.buttons["start"].connect("clicked", self.ask_start)
+         self.buttons["zpos"].connect("clicked", self.move, "+")
+         self.buttons["zneg"].connect("clicked", self.move, "-")
+         self.buttons["complete"].connect("clicked", self.accept)
+-        script = {"script": "ABORT"}
+-        self.buttons["cancel"].connect(
+-            "clicked",
+-            self._screen._confirm_send_action,
+-            ("Are you sure you want to stop the calibration?"),
+-            "printer.gcode.script",
+-            script,
+-        )
+-        self.buttons["start"].connect("clicked", self.start_calibration)
+-
+-        self.dropdown = ComboBoxPlus(model=self.set_commands())
+-        self.dropdown.connect("changed", self.on_dropdown_change)
+-        renderer_text = Gtk.CellRendererText()
+-        renderer_text.set_property("ellipsize", Pango.EllipsizeMode.END)
+-        self.dropdown.pack_start(renderer_text, True)
+-        self.dropdown.add_attribute(renderer_text, "text", 0)
+-        self.dropdown.set_active(0)
++        self.buttons["cancel"].connect("clicked", self.ask_abort)
+ 
+         distgrid = Gtk.Grid()
+         for j, i in enumerate(self.distances):
+-            self.widgets[i] = self._gtk.Button(label=i)
+-            self.widgets[i].set_direction(Gtk.TextDirection.LTR)
+-            self.widgets[i].connect("clicked", self.change_distance, i)
+-            ctx = self.widgets[i].get_style_context()
++            self.widgets[f"dist{i}"] = self._gtk.Button(label=i)
++            self.widgets[f"dist{i}"].set_direction(Gtk.TextDirection.LTR)
++            self.widgets[f"dist{i}"].connect("clicked", self.change_distance, i)
++            ctx = self.widgets[f"dist{i}"].get_style_context()
+             ctx.add_class("horizontal_togglebuttons")
+             if i == self.distance:
+                 ctx.add_class("horizontal_togglebuttons_active")
+-            distgrid.attach(self.widgets[i], j, 0, 1, 1)
+-
+-        self.widgets["move_dist"] = Gtk.Label(_("Move Distance (mm)"))
++            distgrid.attach(self.widgets[f"dist{i}"], j, 0, 1, 1)
++        self.widgets["move_dist"] = Gtk.Label(label="移动步距 (mm)")
+         distances = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+         distances.pack_start(self.widgets["move_dist"], True, True, 0)
+         distances.pack_start(distgrid, True, True, 0)
+ 
+-        start_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+-        start_box.pack_start(self.buttons["start"], True, True, 0)
+-        start_box.pack_start(self.dropdown, True, True, 0)
++        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
++        info.pack_start(pos, True, True, 0)
++        info.pack_start(self.status, False, False, 0)
+ 
+         grid = Gtk.Grid(column_homogeneous=True)
+         if self._screen.vertical_mode:
+-            zpos_row, zneg_row = (
+-                (2, 1)
+-                if self._config.get_config()["main"].getboolean("invert_z", False)
+-                else (1, 2)
+-            )
+-            grid.attach(self.buttons["zpos"], 0, zpos_row, 1, 1)
+-            grid.attach(self.buttons["zneg"], 0, zneg_row, 1, 1)
+-            grid.attach(start_box, 0, 0, 1, 1)
+-            grid.attach(pos, 1, 0, 1, 1)
+-            grid.attach(self.buttons["complete"], 1, 1, 1, 1)
+-            grid.attach(self.buttons["cancel"], 1, 2, 1, 1)
+-            grid.attach(distances, 0, 3, 2, 1)
++            grid.attach(self.buttons["start"], 0, 0, 2, 1)
++            grid.attach(info, 0, 1, 2, 1)
++            grid.attach(self.buttons["zneg"], 0, 2, 1, 1)
++            grid.attach(self.buttons["zpos"], 1, 2, 1, 1)
++            grid.attach(self.buttons["complete"], 0, 3, 1, 1)
++            grid.attach(self.buttons["cancel"], 1, 3, 1, 1)
++            grid.attach(distances, 0, 4, 2, 1)
+         else:
+-            zpos_row, zneg_row = (
+-                (1, 0)
+-                if self._config.get_config()["main"].getboolean("invert_z", False)
+-                else (0, 1)
+-            )
+-            grid.attach(self.buttons["zpos"], 0, zpos_row, 1, 1)
+-            grid.attach(self.buttons["zneg"], 0, zneg_row, 1, 1)
+-            grid.attach(start_box, 1, 0, 1, 1)
+-            grid.attach(pos, 1, 1, 1, 1)
+-            grid.attach(self.buttons["complete"], 2, 0, 1, 1)
+-            grid.attach(self.buttons["cancel"], 2, 1, 1, 1)
+-            grid.attach(distances, 0, 2, 3, 1)
+-
++            grid.attach(self.buttons["start"], 0, 0, 2, 1)
++            grid.attach(info, 2, 0, 2, 2)
++            grid.attach(self.buttons["zneg"], 0, 1, 1, 1)
++            grid.attach(self.buttons["zpos"], 1, 1, 1, 1)
++            grid.attach(self.buttons["complete"], 0, 2, 1, 1)
++            grid.attach(self.buttons["cancel"], 1, 2, 1, 1)
++            grid.attach(distances, 2, 2, 2, 1)
+         self.content.add(grid)
+ 
+-    def on_dropdown_change(self, dropdown):
+-        model = dropdown.get_model()
+-        iterable = dropdown.get_active_iter()
+-        if len(model) == 0 or iterable is None:
+-            return
+-        logging.debug(f"Selected {model[iterable][0]}")
+-
+-    def set_commands(self):
+-        commands = Gtk.ListStore(str)
+-
+-        if "PROBE_CALIBRATE" in self._printer.available_commands:
+-            commands.append({"PROBE_CALIBRATE"})
+-        if "Z_ENDSTOP_CALIBRATE" in self._printer.available_commands:
+-            commands.append({"Z_ENDSTOP_CALIBRATE"})
+-        if "BED_MESH_CALIBRATE" in self._printer.available_commands:
+-            commands.append({"BED_MESH_CALIBRATE METHOD=manual"})
+-        if "DELTA_CALIBRATE" in self._printer.available_commands:
+-            commands.append({"DELTA_CALIBRATE"})
+-            commands.append({"DELTA_CALIBRATE METHOD=manual"})
+-        if "AXIS_TWIST_COMPENSATION_CALIBRATE" in self._printer.available_commands:
+-            commands.append({"AXIS_TWIST_COMPENSATION_CALIBRATE"})
+-
+-        # Custom commands
+-        if self.ks_printer_cfg is not None:
+-            if custom_config := self.ks_printer_cfg.get("zcalibrate_custom_commands", None):
+-                custom_commands = [str(i.strip()) for i in custom_config.split(",")]
+-                for command in custom_commands:
+-                    commands.append({f"{command}"})
+-
+-        logging.info(f"Available commands for calibration: {[row[0] for row in commands]}")
+-        return commands
++    def _set_status(self, text):
++        self.status.set_text(text)
+ 
+-    def rebuild_commands(self):
+-        if len(self.dropdown.get_model()) > 0:
+-            return
+-        new_model = self.set_commands()
+-        self.dropdown.set_model(new_model)
+-        self.dropdown.set_active(0)
++    def activate(self):
++        self.saved_p = self._read_saved_p()
++        self.widgets["saved"].set_text(
++            f"{self.saved_p:.3f} mm" if self.saved_p is not None else "未配置"
++        )
++        self.mp_active = bool(self._printer.get_stat("manual_probe", "is_active"))
++        self.mp_z = self._printer.get_stat("manual_probe", "z_position")
++        if self.mp_active:
++            self._buttons_calibrating()
++            self._set_status("手动对零中：用 Z 下移让喷嘴刚好接触床面，然后点“接受”（勿压床）。")
++        else:
++            self._buttons_idle()
++            if not self.busy:
++                self._set_status(
++                    "点“开始标定”：T0 加热 150°C 并清嘴，小球开关归零并调平，"
++                    "最后停在床面参考点上方（约 0.5 mm）。"
++                )
++        self.update_preview()
++
++    def _buttons_calibrating(self):
++        self.buttons["start"].set_sensitive(False)
++        for name in ("zpos", "zneg", "complete", "cancel"):
++            self.buttons[name].set_sensitive(True)
+ 
+-    @staticmethod
+-    def _csv_to_array(string):
+-        return [float(i.strip()) for i in string.split(",")]
++    def _buttons_idle(self):
++        self.buttons["start"].set_sensitive(not self.busy)
++        for name in ("zpos", "zneg", "complete", "cancel"):
++            self.buttons[name].set_sensitive(False)
+ 
+-    def start_calibration(self, widget):
+-        model = self.dropdown.get_model()
+-        if len(model) == 0:
+-            self._screen.show_popup_message(_("Calibration commands not available yet"))
++    def ask_start(self, widget):
++        if self.busy or self.mp_active:
+             return
+-        iterable = self.dropdown.get_active_iter()
+-        if iterable is None:
+-            self._screen.show_popup_message("Unknown error with dropdown")
++        label = Gtk.Label(
++            label=(
++                "开始标定小球-床面距离？\n\n"
++                "将把 T0 加热到 150°C、清洗喷嘴，\n"
++                "Z 轴在小球开关上归零、涡流探针调平后复压小球，\n"
++                "再把喷嘴移到热床中心上方约 0.5 mm。\n"
++                "过程中禁止用手触碰运动部件。"
++            ),
++            hexpand=True,
++            vexpand=True,
++            halign=Gtk.Align.CENTER,
++            valign=Gtk.Align.CENTER,
++            wrap=True,
++            wrap_mode=Pango.WrapMode.WORD_CHAR,
++        )
++        buttons = [
++            {"name": "开始", "response": Gtk.ResponseType.OK, "style": "dialog-info"},
++            {"name": "取消", "response": Gtk.ResponseType.CANCEL, "style": "dialog-error"},
++        ]
++        self._gtk.Dialog("小球-床距标定", buttons, label, self._start_confirm)
++
++    def _start_confirm(self, dialog, response_id):
++        self._gtk.remove_dialog(dialog)
++        if response_id != Gtk.ResponseType.OK:
+             return
+-        command = model[iterable][0]
+-
++        self.busy = True
++        self.busy_since = time.monotonic()
+         self.buttons["start"].set_sensitive(False)
+-        self.dropdown.set_sensitive(False)
++        self._set_status("准备中：150°C 清嘴 → 小球归零 → 调平 → 复压小球 → 到床面参考点…")
++        self._screen._ws.api.gcode_script("BALL_Z_CALIBRATE")
+ 
+-        self._screen._ws.api.gcode_script("SET_GCODE_OFFSET Z=0")
+-        if self._printer.config_section_exists("bed_mesh"):
+-            self._screen._ws.api.gcode_script("BED_MESH_CLEAR")
+-        if self._printer.get_stat("toolhead", "homed_axes") != "xyz":
+-            self._screen._ws.api.gcode_script("G28")
+-        self._move_to_position(*self._get_calibration_location())
+-        self._screen._ws.api.gcode_script(command)
+-
+-    def _move_to_position(self, x, y):
+-        if not x or not y:
+-            self._screen.show_popup_message(_("Error: Couldn't get a position to probe"))
++    def ask_abort(self, widget):
++        if not self.mp_active:
+             return
+-        logging.info(f"Lifting Z: {self.z_hop}mm {self.z_hop_speed}mm/s")
+-        self._screen._ws.api.gcode_script(f"G91\nG0 Z{self.z_hop} F{self.z_hop_speed * 60}")
+-        logging.info(f"Moving to X:{x} Y:{y}")
+-        self._screen._ws.api.gcode_script(f"G90\nG0 X{x} Y{y} F3000")
+-
+-    def _get_calibration_location(self):
+-        if self.ks_printer_cfg is not None:
+-            x = self.ks_printer_cfg.getfloat("calibrate_x_position", None)
+-            y = self.ks_printer_cfg.getfloat("calibrate_y_position", None)
+-            if x and y:
+-                logging.debug(f"Using KS configured position: {x}, {y}")
+-                return x, y
+-
+-        if self.zero_ref:
+-            logging.debug(f"Using zero reference position: {self.zero_ref}")
+-            return self.zero_ref[0] - self.x_offset, self.zero_ref[1] - self.y_offset
+-
+-        if (
+-            "safe_z_home" in self._printer.get_config_section_list()
+-            and "Z_ENDSTOP_CALIBRATE" not in self._printer.available_commands
+-        ):
+-            return self._get_safe_z()
+-        if self.mesh_radius or "delta" in self._printer.get_config_section("printer")["kinematics"]:
+-            logging.info(f"Round bed calibrating at {self.mesh_origin}")
+-            return self.mesh_origin[0] - self.x_offset, self.mesh_origin[1] - self.y_offset
+-
+-        x, y = self._calculate_position()
+-        return x, y
+-
+-    def _get_safe_z(self):
+-        safe_z = self._printer.get_config_section("safe_z_home")
+-        safe_z_xy = self._csv_to_array(safe_z["home_xy_position"])
+-        logging.debug(f"Using safe_z {safe_z_xy[0]}, {safe_z_xy[1]}")
+-        if "z_hop" in safe_z:
+-            self.z_hop = float(safe_z["z_hop"])
+-        if "z_hop_speed" in safe_z:
+-            self.z_hop_speed = float(safe_z["z_hop_speed"])
+-        return safe_z_xy[0], safe_z_xy[1]
+-
+-    def _calculate_position(self):
+-        if self.mesh_max and self.mesh_min:
+-            mesh_mid_x = (self.mesh_min[0] + self.mesh_max[0]) / 2
+-            mesh_mid_y = (self.mesh_min[1] + self.mesh_max[1]) / 2
+-            logging.debug(f"Probe in the mesh center X:{mesh_mid_x} Y:{mesh_mid_y}")
+-            return mesh_mid_x - self.x_offset, mesh_mid_y - self.y_offset
+-        try:
+-            mid_x = float(self._printer.get_config_section("stepper_x")["position_max"]) / 2
+-            mid_y = float(self._printer.get_config_section("stepper_y")["position_max"]) / 2
+-        except KeyError:
+-            logging.error("Couldn't get max position from stepper_x and stepper_y")
+-            return None, None
+-        logging.debug(f"Probe in the center X:{mid_x} Y:{mid_y}")
+-        return mid_x - self.x_offset, mid_y - self.y_offset
+-
+-    def activate(self):
+-        if self._printer.get_stat("manual_probe", "is_active"):
+-            self.buttons_calibrating()
+-        else:
+-            self.buttons_not_calibrating()
++        label = Gtk.Label(
++            label="中止手动对零？\n喷嘴会抬起、T0 加热关闭。",
++            hexpand=True,
++            vexpand=True,
++            halign=Gtk.Align.CENTER,
++            valign=Gtk.Align.CENTER,
++            wrap=True,
++            wrap_mode=Pango.WrapMode.WORD_CHAR,
++        )
++        buttons = [
++            {"name": "中止", "response": Gtk.ResponseType.OK, "style": "dialog-error"},
++            {"name": "继续", "response": Gtk.ResponseType.CANCEL, "style": "dialog-info"},
++        ]
++        self._gtk.Dialog("中止标定", buttons, label, self._abort_confirm)
++
++    def _abort_confirm(self, dialog, response_id):
++        self._gtk.remove_dialog(dialog)
++        if response_id != Gtk.ResponseType.OK:
++            return
++        self.busy = False
++        self.buttons["start"].set_sensitive(True)
++        self._set_status("已中止。")
++        self._screen._ws.api.gcode_script("ABORT\nG0 Z10 F1200\nM104 S0 T0")
+ 
+     def process_update(self, action, data):
+-        if action == "notify_status_update":
+-            if self._printer.get_stat("toolhead", "homed_axes") != "xyz":
+-                self.widgets["zposition"].set_text("Z: ?")
+-            elif "gcode_move" in data and "gcode_position" in data["gcode_move"]:
+-                self.update_position(data["gcode_move"]["gcode_position"])
+-            if "manual_probe" in data:
+-                if data["manual_probe"]["is_active"]:
+-                    self.buttons_calibrating()
+-                else:
+-                    self.buttons_not_calibrating()
+-            if len(self.dropdown.get_model()) == 0 and self._printer.available_commands:
+-                self.rebuild_commands()
+-        elif action == "notify_gcode_response":
+-            if "out of range" in data.lower():
+-                self._screen.show_popup_message(data)
+-                logging.info(data)
+-            elif "fail" in data.lower() and "use testz" in data.lower():
+-                self._screen.show_popup_message(_("Failed, adjust position first"))
+-                logging.info(data)
+-        return
+-
+-    def update_position(self, position):
+-        self.widgets["zposition"].set_text(f"Z: {position[2]:.3f}")
+-        self.widgets["zoffset"].set_text(f"{abs(position[2] - self.z_offset):.3f}")
++        if action != "notify_status_update":
++            return
++        if "manual_probe" in data:
++            mp = data["manual_probe"]
++            was_active = self.mp_active
++            if "is_active" in mp:
++                self.mp_active = bool(mp["is_active"])
++            if "z_position" in mp:
++                self.mp_z = mp["z_position"]
++            if self.mp_active:
++                self.busy = False
++                self._buttons_calibrating()
++                if not was_active:
++                    self._set_status(
++                        "手动对零中：用 Z 下移让喷嘴刚好接触床面，然后点“接受”（勿压床）。"
++                    )
++            else:
++                self._buttons_idle()
++                if was_active:
++                    if self.accepted_pending:
++                        self._set_status(
++                            "已接受：新小球-床距已算出，请在弹窗确认保存（SAVE_CONFIG）后重启生效。"
++                        )
++                        self.accepted_pending = False
++                    else:
++                        self._set_status("已退出手动对零。想重新标定请再点“开始标定”。")
++        if "gcode_move" in data and "gcode_position" in data["gcode_move"]:
++            self.widgets["current"].set_text(
++                f"Z: {data['gcode_move']['gcode_position'][2]:.3f} mm"
++            )
++        if "idle_timeout" in data and not self.mp_active and self.busy:
++            state = data["idle_timeout"].get("state")
++            if state == "Ready" and (time.monotonic() - self.busy_since) > 2.0:
++                self.busy = False
++                self._buttons_idle()
++                self._set_status("未进入手动对零，请查看报错信息后重试。")
++        self.update_preview()
++
++    def update_preview(self):
++        if self.mp_active and self.saved_p is not None:
++            z = self.mp_z
++            if z is None:
++                pos = self._printer.get_stat("gcode_move", "gcode_position")
++                z = pos[2] if pos else None
++            if z is not None:
++                self.widgets["new"].set_text(f"{self.saved_p - float(z):.3f} mm")
++                return
++        self.widgets["new"].set_text("--")
+ 
+     def change_distance(self, widget, distance):
+-        logging.info(f"### Distance {distance}")
+-        self.widgets[f"{self.distance}"].get_style_context().remove_class(
++        self.widgets[f"dist{self.distance}"].get_style_context().remove_class(
+             "horizontal_togglebuttons_active"
+         )
+-        self.widgets[f"{distance}"].get_style_context().add_class("horizontal_togglebuttons_active")
+         self.distance = distance
++        self.widgets[f"dist{distance}"].get_style_context().add_class(
++            "horizontal_togglebuttons_active"
++        )
+ 
+     def move(self, widget, direction):
++        if not self.mp_active:
++            return
+         self._screen._ws.api.gcode_script(f"TESTZ Z={direction}{self.distance}")
+ 
+     def accept(self, widget):
+-        logging.info("Accepting Z position")
++        if not self.mp_active:
++            return
++        self.accepted_pending = True
++        self._set_status("已接受，等待 Klipper 计算新床距…")
+         self._screen._ws.api.gcode_script("ACCEPT")
+-
+-    def buttons_calibrating(self):
+-        self.buttons["start"].get_style_context().remove_class("color3")
+-        self.buttons["start"].set_sensitive(False)
+-        self.dropdown.set_sensitive(False)
+-
+-        self.buttons["zpos"].set_sensitive(True)
+-        self.buttons["zpos"].get_style_context().add_class("color4")
+-        self.buttons["zneg"].set_sensitive(True)
+-        self.buttons["zneg"].get_style_context().add_class("color1")
+-        self.buttons["complete"].set_sensitive(True)
+-        self.buttons["complete"].get_style_context().add_class("color3")
+-        self.buttons["cancel"].set_sensitive(True)
+-        self.buttons["cancel"].get_style_context().add_class("color2")
+-
+-    def buttons_not_calibrating(self):
+-        self.buttons["start"].get_style_context().add_class("color3")
+-        self.buttons["start"].set_sensitive(True)
+-        self.dropdown.set_sensitive(True)
+-
+-        self.buttons["zpos"].set_sensitive(False)
+-        self.buttons["zpos"].get_style_context().remove_class("color4")
+-        self.buttons["zneg"].set_sensitive(False)
+-        self.buttons["zneg"].get_style_context().remove_class("color1")
+-        self.buttons["complete"].set_sensitive(False)
+-        self.buttons["complete"].get_style_context().remove_class("color3")
+-        self.buttons["cancel"].set_sensitive(False)
+-        self.buttons["cancel"].get_style_context().remove_class("color2")
+diff --git a/screen.py b/screen.py
+index 9e81a15e..c94f2832 100755
+--- a/screen.py
++++ b/screen.py
+@@ -1105,7 +1105,12 @@ class KlipperScreen(Gtk.ApplicationWindow):
+             zlabel = Gtk.Label(label=msg, hexpand=True, vexpand=True, wrap=True)
+             zlabel.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+             grid.attach(zlabel, 0, 1, 2, 1)
+-            if "Z_OFFSET_APPLY_PROBE" in self.printer.available_commands:
++            z_uses_probe = False
++            if "stepper_z" in self.printer.get_config_section_list():
++                z_uses_probe = "probe" in self.printer.get_config_section("stepper_z").get(
++                    "endstop_pin", ""
++                )
++            if z_uses_probe and "Z_OFFSET_APPLY_PROBE" in self.printer.available_commands:
+                 apply_probe = self.gtk.Button(label=_("Save Z") + "\n" + "Probe", style="color1")
+                 apply_probe.set_vexpand(False)
+                 apply_probe.set_size_request(-1, self.gtk.dialog_buttons_height)
+@@ -1116,7 +1121,7 @@ class KlipperScreen(Gtk.ApplicationWindow):
+                 apply_end.set_vexpand(False)
+                 apply_end.set_size_request(-1, self.gtk.dialog_buttons_height)
+                 apply_end.connect("clicked", self.save, "Z_OFFSET_APPLY_ENDSTOP")
+-                grid.attach(apply_end, 1, 2, 1, 1)
++                grid.attach(apply_end, 1 if z_uses_probe else 0, 2, 1, 1)
+         if self.confirm is not None:
+             self.gtk.remove_dialog(self.confirm)
+         self.confirm = self.gtk.Dialog("KlipperScreen", buttons, grid, self.save)

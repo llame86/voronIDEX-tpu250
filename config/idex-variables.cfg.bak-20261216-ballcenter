@@ -1,0 +1,6 @@
+[Variables]
+preferred_tool_change = 'CLASSIC'
+t1_offset_x = -1.259
+t1_offset_y = 1.256
+t1_offset_z = 0.127
+
